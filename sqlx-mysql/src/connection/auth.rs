@@ -2,8 +2,6 @@ use bytes::buf::Chain;
 use bytes::Bytes;
 use digest::{Digest, OutputSizeUser};
 use generic_array::GenericArray;
-use rand::thread_rng;
-use rsa::{pkcs8::DecodePublicKey, Oaep, RsaPublicKey};
 use sha1::Sha1;
 use sha2::Sha256;
 
@@ -131,40 +129,24 @@ fn scramble_sha256(
 
 async fn encrypt_rsa<'s>(
     stream: &'s mut MySqlStream,
-    public_key_request_id: u8,
+    _public_key_request_id: u8,
     password: &'s str,
-    nonce: &'s Chain<Bytes, Bytes>,
+    _nonce: &'s Chain<Bytes, Bytes>,
 ) -> Result<Vec<u8>, Error> {
     // https://mariadb.com/kb/en/caching_sha2_password-authentication-plugin/
 
-    if stream.is_tls {
+    rsa_auth_response(stream.is_tls, password)
+}
+
+fn rsa_auth_response(is_tls: bool, password: &str) -> Result<Vec<u8>, Error> {
+    if is_tls {
         // If in a TLS stream, send the password directly in clear text
-        return Ok(to_asciz(password));
+        Ok(to_asciz(password))
+    } else {
+        Err(Error::Configuration(
+            "RSA authentication is disabled; TLS is required".into(),
+        ))
     }
-
-    // client sends a public key request
-    stream.write_packet(&[public_key_request_id][..])?;
-    stream.flush().await?;
-
-    // server sends a public key response
-    let packet = stream.recv_packet().await?;
-    let rsa_pub_key = &packet[1..];
-
-    // xor the password with the given nonce
-    let mut pass = to_asciz(password);
-
-    let (a, b) = (nonce.first_ref(), nonce.last_ref());
-    let mut nonce = Vec::with_capacity(a.len() + b.len());
-    nonce.extend_from_slice(a);
-    nonce.extend_from_slice(b);
-
-    xor_eq(&mut pass, &nonce);
-
-    // client sends an RSA encrypted password
-    let pkey = parse_rsa_pub_key(rsa_pub_key)?;
-    let padding = Oaep::new::<sha1::Sha1>();
-    pkey.encrypt(&mut thread_rng(), padding, &pass[..])
-        .map_err(Error::protocol)
 }
 
 // XOR(x, y)
@@ -185,13 +167,127 @@ fn to_asciz(s: &str) -> Vec<u8> {
     z.into_bytes()
 }
 
-// https://docs.rs/rsa/0.3.0/rsa/struct.RSAPublicKey.html?search=#example-1
-fn parse_rsa_pub_key(key: &[u8]) -> Result<RsaPublicKey, Error> {
-    let pem = std::str::from_utf8(key).map_err(Error::protocol)?;
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
 
-    // This takes advantage of the knowledge that we know
-    // we are receiving a PKCS#8 RSA Public Key at all
-    // times from MySQL
+    use bytes::{Buf, Bytes};
+    use futures_util::task::noop_waker_ref;
 
-    RsaPublicKey::from_public_key_pem(pem).map_err(Error::protocol)
+    use super::{rsa_auth_response, AuthPlugin};
+    use crate::collation::CharSet;
+    use crate::connection::stream::MySqlStream;
+    use crate::error::Error;
+    use crate::io::ReadBuf;
+    use crate::net::Socket;
+    use crate::protocol::Packet;
+    use crate::MySqlConnectOptions;
+
+    struct RecordingSocket {
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl Socket for RecordingSocket {
+        fn try_read(&mut self, _buf: &mut dyn ReadBuf) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+
+        fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Ok(buf.len())
+        }
+
+        fn poll_read_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_write_ready(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn non_tls_stream() -> (MySqlStream, Arc<AtomicUsize>) {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let socket = RecordingSocket {
+            writes: Arc::clone(&writes),
+        };
+        let charset = CharSet::utf8mb4;
+        let stream = MySqlStream::with_socket(
+            charset,
+            charset.default_collation(),
+            &MySqlConnectOptions::new(),
+            Box::new(socket) as Box<dyn Socket>,
+        );
+
+        (stream, writes)
+    }
+
+    fn poll_ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = Box::pin(future);
+        let mut context = Context::from_waker(noop_waker_ref());
+
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("authentication future unexpectedly pending"),
+        }
+    }
+
+    fn assert_tls_configuration_error(error: Error) {
+        assert!(matches!(error, Error::Configuration(_)));
+        assert_eq!(
+            error.to_string(),
+            "error with configuration: RSA authentication is disabled; TLS is required"
+        );
+    }
+
+    #[test]
+    fn rsa_auth_response_requires_tls() {
+        let error = rsa_auth_response(false, "password").unwrap_err();
+
+        assert_tls_configuration_error(error);
+    }
+
+    #[test]
+    fn rsa_auth_response_returns_asciz_password_over_tls() {
+        assert_eq!(rsa_auth_response(true, "password").unwrap(), b"password\0");
+    }
+
+    #[test]
+    fn sha256_password_requires_tls_without_writing() {
+        let (mut stream, writes) = non_tls_stream();
+        let nonce = Bytes::from_static(b"first").chain(Bytes::from_static(b"second"));
+
+        let error =
+            poll_ready(AuthPlugin::Sha256Password.scramble(&mut stream, "password", &nonce))
+                .unwrap_err();
+
+        assert_tls_configuration_error(error);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn caching_sha2_full_auth_requires_tls_without_writing() {
+        let (mut stream, writes) = non_tls_stream();
+        let nonce = Bytes::from_static(b"first").chain(Bytes::from_static(b"second"));
+        let packet = Packet(Bytes::from_static(&[0x01, 0x04]));
+
+        let error = poll_ready(AuthPlugin::CachingSha2Password.handle(
+            &mut stream,
+            packet,
+            "password",
+            &nonce,
+        ))
+        .unwrap_err();
+
+        assert_tls_configuration_error(error);
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
+    }
 }
