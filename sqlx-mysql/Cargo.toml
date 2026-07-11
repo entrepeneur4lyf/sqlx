@@ -23,7 +23,7 @@ time = ["dep:time", "sqlx-core/time"]
 uuid = ["dep:uuid", "sqlx-core/uuid"]
 
 [dependencies]
-sqlx-core = { workspace = true }
+sqlx-core = { version = "=0.8.6" }
 
 # Futures crates
 futures-channel = { version = "0.3.19", default-features = false, features = ["sink", "alloc", "std"] }
